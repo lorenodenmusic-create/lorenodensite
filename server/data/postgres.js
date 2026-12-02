@@ -1,4 +1,5 @@
 'use strict';
+const { env } = require('../env');
 /* Postgres backend — Supabase, or any Postgres.
  *
  *   DATABASE_URL  postgresql://postgres.<ref>:<pw>@<host>:6543/postgres
@@ -21,6 +22,36 @@ const { Pool } = require('pg');
  *                    (Project Settings → Database → SSL Configuration)
  *   PGSSL_NO_VERIFY  last resort; logs a warning every start
  */
+/* A PEM pasted into a hosting dashboard rarely survives intact. Netlify's
+   variable editor replaces its newlines with spaces; others escape them as
+   \n, or wrap the whole thing in quotes. Node's TLS layer rejects all of
+   those with a parse error that names none of them.
+
+   The body is base64, where whitespace is not data, so the certificate can
+   simply be rebuilt: take what is between the markers, drop every space and
+   escape, and re-wrap at 64 characters. Several certificates in one value —
+   a chain — are each rebuilt and rejoined. */
+function normalisePem(raw) {
+  const text = String(raw).replace(/\\n/g, '\n').replace(/^['"]|['"]$/g, '');
+  const blocks = text.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
+  if (!blocks || !blocks.length) {
+    throw new Error('PGSSL_CA has no certificate in it. Paste the whole file, ' +
+                    'including its -----BEGIN CERTIFICATE----- and -----END CERTIFICATE----- lines.');
+  }
+  return blocks.map(block => {
+    const body = block
+      .replace(/-----BEGIN CERTIFICATE-----/, '')
+      .replace(/-----END CERTIFICATE-----/, '')
+      .replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body)) {
+      throw new Error('PGSSL_CA is damaged: the text between the BEGIN and END lines is not base64.');
+    }
+    return '-----BEGIN CERTIFICATE-----\n' +
+           (body.match(/.{1,64}/g) || []).join('\n') +
+           '\n-----END CERTIFICATE-----\n';
+  }).join('');
+}
+
 function tlsFor(url) {
   if (/@(localhost|127\.0\.0\.1)[:/]/.test(url)) return false;
   if (String(process.env.PGSSL_NO_VERIFY || '').toLowerCase() === 'true') {
@@ -28,9 +59,14 @@ function tlsFor(url) {
                  'Set PGSSL_CA to the database CA instead.');
     return { rejectUnauthorized: false };
   }
-  const ca = process.env.PGSSL_CA;
+  const ca = env('PGSSL_CA');
   if (ca) {
-    return { rejectUnauthorized: true, ca: ca.includes('BEGIN CERTIFICATE') ? ca : fs.readFileSync(ca, 'utf8') };
+    if (!ca.includes('BEGIN CERTIFICATE')) {
+      try { return { rejectUnauthorized: true, ca: fs.readFileSync(ca, 'utf8') }; }
+      catch { throw new Error(`PGSSL_CA is neither a certificate nor a readable file (${ca}). ` +
+                              'Paste the whole certificate, including its BEGIN and END lines.'); }
+    }
+    return { rejectUnauthorized: true, ca: normalisePem(ca) };
   }
   return { rejectUnauthorized: true };
 }
@@ -70,7 +106,7 @@ CREATE INDEX IF NOT EXISTS idx_reset_user ON reset_tokens(user_id);
 `;
 
 function create() {
-  const url = process.env.DATABASE_URL;
+  const url = env('DATABASE_URL');
   if (!url) throw new Error('DATABASE_URL is required when DB_DRIVER=postgres.');
 
   /* PGSCHEMA puts every table in a named schema instead of public. It is how
